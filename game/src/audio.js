@@ -1,166 +1,109 @@
-// audio.js — every sound in DOUBLETAKE is synthesised with WebAudio: no
-// audio files, no network. A find chime climbs a pentatonic ladder with the
-// streak, mistakes thud, hints shimmer, and clearing a scene plays a small
-// fanfare over a soft ambient pad that follows the scene's mood.
+// Synthesised sound: pentatonic find-chimes that climb with your streak,
+// a soft thud for mistakes, hint shimmer, clear fanfare and a quiet pad.
+// No audio files; everything is oscillators, started on the first gesture.
 
-/** Pentatonic ladder the find chime climbs as the streak grows. */
-const LADDER = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51];
+let context = null;
+let masterGain = null;
+let ambientNodes = null;
+export let muted = false;
 
-/** Ambient pad root notes per scene (harbor dawn to undersea deep). */
-const PAD_ROOTS = [196.0, 220.0, 174.61, 261.63, 164.81, 146.83];
-
-export class SoundBank {
-  constructor() {
-    this.ctx = null;
-    this.master = null;
-    this.padNodes = null;
-    this.enabled = true;
+function ensureContext() {
+  if (context) {
+    if (context.state === 'suspended') context.resume();
+    return context;
   }
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return null;
+  context = new AudioCtor();
+  masterGain = context.createGain();
+  masterGain.gain.value = muted ? 0 : 0.5;
+  masterGain.connect(context.destination);
+  return context;
+}
 
-  /** Create/resume the context; must be called from a user gesture. */
-  unlock() {
-    if (!this.ctx) {
-      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (!AC) return false;
-      this.ctx = new AC();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = 0.5;
-      this.master.connect(this.ctx.destination);
-    }
-    if (this.ctx.state === 'suspended') this.ctx.resume();
-    return true;
-  }
+export function unlockAudio() {
+  if (ensureContext()) startAmbientPad();
+}
 
-  setEnabled(on) {
-    this.enabled = on;
-    if (this.master) this.master.gain.value = on ? 0.5 : 0;
-    if (!on) this.stopPad();
-  }
+export function toggleMute() {
+  muted = !muted;
+  if (masterGain) masterGain.gain.value = muted ? 0 : 0.5;
+  return muted;
+}
 
-  /** One oscillator note with a soft attack/decay envelope. */
-  note(freq, { type = 'sine', at = 0, dur = 0.35, gain = 0.22, slideTo = null } = {}) {
-    if (!this.ctx || !this.enabled) return;
-    const t0 = this.ctx.currentTime + at;
-    const osc = this.ctx.createOscillator();
-    const env = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t0);
-    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
-    env.gain.setValueAtTime(0, t0);
-    env.gain.linearRampToValueAtTime(gain, t0 + 0.015);
-    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(env).connect(this.master);
-    osc.start(t0);
-    osc.stop(t0 + dur + 0.05);
-  }
+function tone(frequency, { type = 'sine', seconds = 0.35, volume = 0.22, delay = 0, slideTo = null } = {}) {
+  const ctx = ensureContext();
+  if (!ctx) return;
+  const start = ctx.currentTime + delay;
+  const oscillator = ctx.createOscillator();
+  const gain = ctx.createGain();
+  oscillator.type = type;
+  oscillator.frequency.setValueAtTime(frequency, start);
+  if (slideTo) oscillator.frequency.exponentialRampToValueAtTime(slideTo, start + seconds);
+  gain.gain.setValueAtTime(0, start);
+  gain.gain.linearRampToValueAtTime(volume, start + 0.015);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + seconds);
+  oscillator.connect(gain).connect(masterGain);
+  oscillator.start(start);
+  oscillator.stop(start + seconds + 0.05);
+}
 
-  /** Filtered noise burst (mistake thud body, paper-ish UI ticks). */
-  noise({ at = 0, dur = 0.18, gain = 0.16, freq = 320 } = {}) {
-    if (!this.ctx || !this.enabled) return;
-    const t0 = this.ctx.currentTime + at;
-    const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
-    const buffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-    const src = this.ctx.createBufferSource();
-    src.buffer = buffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = freq;
-    const env = this.ctx.createGain();
-    env.gain.setValueAtTime(gain, t0);
-    env.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    src.connect(filter).connect(env).connect(this.master);
-    src.start(t0);
-  }
+// C major pentatonic ladder; each streak step rings one rung higher.
+const PENTATONIC = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51, 1567.98, 1760];
 
-  /** Find chime: higher rung for longer streaks, plus a sparkle octave. */
-  find(streak = 1) {
-    const rung = LADDER[Math.min(LADDER.length - 1, Math.max(0, streak - 1))];
-    this.note(rung, { type: 'triangle', dur: 0.42, gain: 0.26 });
-    this.note(rung * 2, { type: 'sine', at: 0.05, dur: 0.3, gain: 0.1 });
-    this.note(rung * 1.5, { type: 'sine', at: 0.09, dur: 0.34, gain: 0.12 });
-  }
+export function playFindChime(streak) {
+  const rung = PENTATONIC[Math.min(streak, PENTATONIC.length - 1)];
+  tone(rung, { type: 'triangle', seconds: 0.5, volume: 0.26 });
+  tone(rung * 2, { type: 'sine', seconds: 0.34, volume: 0.1, delay: 0.03 });
+  if (streak >= 3) tone(rung * 1.5, { type: 'sine', seconds: 0.4, volume: 0.12, delay: 0.07 });
+}
 
-  /** Wrong click: low thud with a dull buzz. */
-  mistake() {
-    this.noise({ dur: 0.2, gain: 0.2, freq: 240 });
-    this.note(130, { type: 'square', dur: 0.22, gain: 0.07, slideTo: 82 });
-  }
+export function playMistakeThud() {
+  tone(140, { type: 'sine', seconds: 0.28, volume: 0.3, slideTo: 72 });
+  tone(95, { type: 'triangle', seconds: 0.22, volume: 0.18, delay: 0.02 });
+}
 
-  /** Hint: rising shimmer arpeggio. */
-  hint() {
-    [880, 1108.73, 1318.51, 1760].forEach((f, i) => {
-      this.note(f, { type: 'sine', at: i * 0.07, dur: 0.4, gain: 0.11 });
-    });
-  }
+export function playHintShimmer() {
+  [1318.51, 1567.98, 2093].forEach((frequency, i) => {
+    tone(frequency, { type: 'sine', seconds: 0.45, volume: 0.1, delay: i * 0.09 });
+  });
+}
 
-  /** UI button tick. */
-  click() {
-    this.note(740, { type: 'triangle', dur: 0.09, gain: 0.1 });
-  }
+export function playButtonClick() {
+  tone(740, { type: 'triangle', seconds: 0.09, volume: 0.12 });
+}
 
-  /** Scene-clear fanfare: a little major-key flourish. */
-  fanfare() {
-    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
-      this.note(f, { type: 'triangle', at: i * 0.13, dur: 0.55, gain: 0.24 });
-    });
-    this.note(1318.51, { type: 'sine', at: 0.55, dur: 0.8, gain: 0.16 });
-    this.note(261.63, { type: 'sine', at: 0.52, dur: 0.9, gain: 0.14 });
-  }
+export function playClearFanfare() {
+  [523.25, 659.25, 783.99, 1046.5, 1318.51].forEach((frequency, i) => {
+    tone(frequency, { type: 'triangle', seconds: 0.65, volume: 0.22, delay: i * 0.13 });
+  });
+  tone(1567.98, { type: 'sine', seconds: 1.1, volume: 0.16, delay: 0.68 });
+}
 
-  /** Blitz time-out: descending two-tone. */
-  fail() {
-    this.note(392, { type: 'triangle', dur: 0.4, gain: 0.2 });
-    this.note(261.63, { type: 'triangle', at: 0.3, dur: 0.7, gain: 0.2 });
-  }
+export function playFailTone() {
+  [392, 329.63, 261.63].forEach((frequency, i) => {
+    tone(frequency, { type: 'triangle', seconds: 0.5, volume: 0.18, delay: i * 0.18 });
+  });
+}
 
-  /** Clock warning tick in the last Blitz seconds. */
-  tick() {
-    this.note(1180, { type: 'square', dur: 0.05, gain: 0.05 });
-  }
-
-  /**
-   * Soft ambient pad for a scene: two detuned triangles through a slow
-   * filter LFO, quiet enough to sit under the chimes. Restarting with a new
-   * scene index retunes it; stopPad silences it.
-   */
-  startPad(sceneIndex) {
-    if (!this.ctx || !this.enabled) return;
-    this.stopPad();
-    const root = PAD_ROOTS[sceneIndex % PAD_ROOTS.length];
-    const gain = this.ctx.createGain();
-    gain.gain.value = 0;
-    gain.gain.linearRampToValueAtTime(0.045, this.ctx.currentTime + 2.5);
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 620;
-    const lfo = this.ctx.createOscillator();
-    lfo.frequency.value = 0.07;
-    const lfoGain = this.ctx.createGain();
-    lfoGain.gain.value = 240;
-    lfo.connect(lfoGain).connect(filter.frequency);
-    const oscs = [root, root * 1.5, root * 2.02].map((f) => {
-      const osc = this.ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.value = f;
-      osc.connect(filter);
-      osc.start();
-      return osc;
-    });
-    filter.connect(gain).connect(this.master);
-    lfo.start();
-    this.padNodes = { oscs, lfo, gain };
-  }
-
-  stopPad() {
-    if (!this.padNodes || !this.ctx) return;
-    const { oscs, lfo, gain } = this.padNodes;
-    const t = this.ctx.currentTime;
-    gain.gain.cancelScheduledValues(t);
-    gain.gain.setValueAtTime(gain.gain.value, t);
-    gain.gain.linearRampToValueAtTime(0, t + 0.6);
-    for (const osc of [...oscs, lfo]) osc.stop(t + 0.7);
-    this.padNodes = null;
-  }
+function startAmbientPad() {
+  if (!context || ambientNodes) return;
+  const gain = context.createGain();
+  gain.gain.value = 0.035;
+  gain.connect(masterGain);
+  const oscillators = [196, 246.94, 293.66].map((frequency) => {
+    const oscillator = context.createOscillator();
+    oscillator.type = 'sine';
+    oscillator.frequency.value = frequency;
+    oscillator.connect(gain);
+    oscillator.start();
+    return oscillator;
+  });
+  const lfo = context.createOscillator();
+  const lfoGain = context.createGain();
+  lfo.frequency.value = 0.07;
+  lfoGain.gain.value = 0.016;
+  lfo.connect(lfoGain).connect(gain.gain);
+  lfo.start();
+  ambientNodes = { gain, oscillators, lfo };
 }

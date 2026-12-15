@@ -1,353 +1,384 @@
-// draw.js — the painter's toolbox. Scene painters work in a 1000x1000
-// coordinate space whatever the panel's pixel size; a Pen maps that space
-// onto a canvas and offers the shapes the scenes are built from (gradients,
-// lanterns, pines, fish, stars...). Every helper is a pure function of its
-// arguments plus the animation clock `t`, so a frozen t paints a frozen
-// frame — that is what makes the screenshots deterministic.
+// Panel painting: gradient sky, a distinct backdrop silhouette per scene,
+// the shared seeded scatter, then the ten hero props for this side.
+// Coordinates are panel space (612x560); callers translate/scale as needed.
 
-import { scatter } from './rng.js';
+import { SCENES, PANEL_WIDTH, PANEL_HEIGHT, heroVariant } from './scenes.js';
+import { drawProp } from './painters.js';
 
-/** Map scene-space coordinates onto one panel canvas. */
-export class Pen {
-  constructor(ctx, width, height) {
-    this.ctx = ctx;
-    this.w = width;
-    this.h = height;
-    this.sx = width / 1000;
-    this.sy = height / 1000;
+function roundedClip(ctx, width, height, radius) {
+  ctx.beginPath();
+  ctx.roundRect(0, 0, width, height, radius);
+  ctx.clip();
+}
+
+function paintSkyAndGround(ctx, def) {
+  const sky = ctx.createLinearGradient(0, 0, 0, def.horizon);
+  sky.addColorStop(0, def.palette.skyTop);
+  sky.addColorStop(1, def.palette.skyBot);
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, PANEL_WIDTH, def.horizon + 2);
+  const ground = ctx.createLinearGradient(0, def.horizon, 0, PANEL_HEIGHT);
+  ground.addColorStop(0, def.palette.ground);
+  ground.addColorStop(1, def.palette.ground2);
+  ctx.fillStyle = ground;
+  ctx.fillRect(0, def.horizon, PANEL_WIDTH, PANEL_HEIGHT - def.horizon);
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.fillRect(0, def.horizon - 2, PANEL_WIDTH, 3);
+}
+
+function silhouetteHills(ctx, def, baseY, amplitude, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(0, baseY);
+  for (let x = 0; x <= PANEL_WIDTH; x += 24) {
+    const y = baseY - Math.abs(Math.sin(x * 0.011 + def.horizon)) * amplitude
+      - Math.sin(x * 0.03) * amplitude * 0.25;
+    ctx.lineTo(x, y);
   }
+  ctx.lineTo(PANEL_WIDTH, baseY + 4);
+  ctx.closePath();
+  ctx.fill();
+}
 
-  x(v) { return v * this.sx; }
-  y(v) { return v * this.sy; }
-
-  /** Vertical gradient fill over the whole panel from colour stops. */
-  sky(stops) {
-    const g = this.ctx.createLinearGradient(0, 0, 0, this.h);
-    stops.forEach((colour, i) => g.addColorStop(i / (stops.length - 1), colour));
-    this.ctx.fillStyle = g;
-    this.ctx.fillRect(0, 0, this.w, this.h);
-  }
-
-  /** Gradient band between two scene-space heights. */
-  band(y0, y1, stops) {
-    const g = this.ctx.createLinearGradient(0, this.y(y0), 0, this.y(y1));
-    stops.forEach((colour, i) => g.addColorStop(i / (stops.length - 1), colour));
-    this.ctx.fillStyle = g;
-    this.ctx.fillRect(0, this.y(y0), this.w, this.y(y1 - y0));
-  }
-
-  rect(x, y, w, h, colour) {
-    this.ctx.fillStyle = colour;
-    this.ctx.fillRect(this.x(x), this.y(y), this.x(w), this.y(h));
-  }
-
-  roundRect(x, y, w, h, r, colour) {
-    const c = this.ctx;
-    c.beginPath();
-    c.roundRect(this.x(x), this.y(y), this.x(w), this.y(h), this.x(r));
-    c.fillStyle = colour;
-    c.fill();
-  }
-
-  circle(x, y, r, colour) {
-    const c = this.ctx;
-    c.beginPath();
-    c.ellipse(this.x(x), this.y(y), this.x(r), this.y(r), 0, 0, Math.PI * 2);
-    c.fillStyle = colour;
-    c.fill();
-  }
-
-  ellipse(x, y, rx, ry, colour, rot = 0) {
-    const c = this.ctx;
-    c.beginPath();
-    c.ellipse(this.x(x), this.y(y), this.x(rx), this.y(ry), rot, 0, Math.PI * 2);
-    c.fillStyle = colour;
-    c.fill();
-  }
-
-  ring(x, y, r, colour, width = 6) {
-    const c = this.ctx;
-    c.beginPath();
-    c.ellipse(this.x(x), this.y(y), this.x(r), this.y(r), 0, 0, Math.PI * 2);
-    c.strokeStyle = colour;
-    c.lineWidth = this.x(width);
-    c.stroke();
-  }
-
-  poly(points, colour) {
-    const c = this.ctx;
-    c.beginPath();
-    points.forEach(([px, py], i) => {
-      if (i === 0) c.moveTo(this.x(px), this.y(py));
-      else c.lineTo(this.x(px), this.y(py));
-    });
-    c.closePath();
-    c.fillStyle = colour;
-    c.fill();
-  }
-
-  tri(x1, y1, x2, y2, x3, y3, colour) {
-    this.poly([[x1, y1], [x2, y2], [x3, y3]], colour);
-  }
-
-  line(x1, y1, x2, y2, colour, width = 5) {
-    const c = this.ctx;
-    c.beginPath();
-    c.moveTo(this.x(x1), this.y(y1));
-    c.lineTo(this.x(x2), this.y(y2));
-    c.strokeStyle = colour;
-    c.lineWidth = this.x(width);
-    c.lineCap = 'round';
-    c.stroke();
-  }
-
-  /** Quadratic curve through a control point. */
-  curve(x1, y1, cx, cy, x2, y2, colour, width = 5) {
-    const c = this.ctx;
-    c.beginPath();
-    c.moveTo(this.x(x1), this.y(y1));
-    c.quadraticCurveTo(this.x(cx), this.y(cy), this.x(x2), this.y(y2));
-    c.strokeStyle = colour;
-    c.lineWidth = this.x(width);
-    c.lineCap = 'round';
-    c.stroke();
-  }
-
-  /** Filled quadratic blob: two curves closing a lens/teardrop shape. */
-  blob(x, y, w, h, colour, lean = 0) {
-    const c = this.ctx;
-    c.beginPath();
-    c.moveTo(this.x(x), this.y(y - h / 2));
-    c.quadraticCurveTo(this.x(x + w / 2 + lean), this.y(y), this.x(x), this.y(y + h / 2));
-    c.quadraticCurveTo(this.x(x - w / 2 + lean), this.y(y), this.x(x), this.y(y - h / 2));
-    c.fillStyle = colour;
-    c.fill();
-  }
-
-  /** Arc stroke (for rainbows, smoke curls, jellyfish bells). */
-  arc(x, y, r, a0, a1, colour, width = 6) {
-    const c = this.ctx;
-    c.beginPath();
-    c.ellipse(this.x(x), this.y(y), this.x(r), this.y(r), 0, a0, a1);
-    c.strokeStyle = colour;
-    c.lineWidth = this.x(width);
-    c.lineCap = 'round';
-    c.stroke();
-  }
-
-  /** Soft radial glow centred on a point (lanterns, moons, gems). */
-  glow(x, y, r, colour) {
-    const c = this.ctx;
-    const g = c.createRadialGradient(this.x(x), this.y(y), 0, this.x(x), this.y(y), this.x(r));
-    g.addColorStop(0, colour);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    c.fillStyle = g;
-    c.fillRect(this.x(x - r), this.y(y - r), this.x(r * 2), this.y(r * 2));
-  }
-
-  /** Five-pointed star. */
-  star(x, y, r, colour, rot = -Math.PI / 2) {
-    const points = [];
-    for (let i = 0; i < 10; i++) {
-      const rad = i % 2 === 0 ? r : r * 0.45;
-      const a = rot + (i * Math.PI) / 5;
-      points.push([x + Math.cos(a) * rad, y + Math.sin(a) * rad]);
+function buildingRow(ctx, def, baseY, color, litWindows) {
+  ctx.fillStyle = color;
+  let x = -10;
+  let step = 0;
+  while (x < PANEL_WIDTH) {
+    const width = 58 + ((step * 37) % 44);
+    const height = 74 + ((step * 53) % 96);
+    ctx.fillRect(x, baseY - height, width, height);
+    ctx.beginPath();
+    ctx.moveTo(x - 4, baseY - height);
+    ctx.lineTo(x + width / 2, baseY - height - 26);
+    ctx.lineTo(x + width + 4, baseY - height);
+    ctx.closePath();
+    ctx.fill();
+    if (litWindows) {
+      ctx.fillStyle = 'rgba(255,209,102,0.9)';
+      for (let wy = baseY - height + 18; wy < baseY - 16; wy += 26) {
+        for (let wx = x + 10; wx < x + width - 10; wx += 22) {
+          if ((wx * 7 + wy * 13) % 5 !== 0) ctx.fillRect(wx, wy, 10, 13);
+        }
+      }
+      ctx.fillStyle = color;
     }
-    this.poly(points, colour);
-  }
-
-  /** Four-point sparkle (bright star / glint). */
-  sparkle(x, y, r, colour) {
-    this.poly([
-      [x, y - r], [x + r * 0.22, y - r * 0.22], [x + r, y], [x + r * 0.22, y + r * 0.22],
-      [x, y + r], [x - r * 0.22, y + r * 0.22], [x - r, y], [x - r * 0.22, y - r * 0.22],
-    ], colour);
-  }
-
-  /** Crescent moon: disc minus an offset disc of sky colour. */
-  crescent(x, y, r, colour, skyColour, flip = 1) {
-    this.circle(x, y, r, colour);
-    this.circle(x + flip * r * 0.45, y - r * 0.18, r * 0.85, skyColour);
-  }
-
-  /** Puffy cloud from overlapping ellipses. */
-  cloud(x, y, s, colour) {
-    this.ellipse(x, y, 70 * s, 26 * s, colour);
-    this.ellipse(x - 45 * s, y + 8 * s, 45 * s, 20 * s, colour);
-    this.ellipse(x + 48 * s, y + 6 * s, 50 * s, 22 * s, colour);
-    this.ellipse(x + 5 * s, y - 16 * s, 42 * s, 24 * s, colour);
-  }
-
-  /** Pine tree: trunk plus three stacked frond triangles. */
-  pine(x, y, s, dark, light) {
-    this.rect(x - 7 * s, y - 40 * s, 14 * s, 44 * s, '#5a3d26');
-    this.tri(x - 62 * s, y - 30 * s, x + 62 * s, y - 30 * s, x, y - 150 * s, dark);
-    this.tri(x - 50 * s, y - 105 * s, x + 50 * s, y - 105 * s, x, y - 215 * s, dark);
-    this.tri(x - 36 * s, y - 175 * s, x + 36 * s, y - 175 * s, x, y - 275 * s, light);
-  }
-
-  /** Round leafy tree. */
-  roundTree(x, y, s, dark, light) {
-    this.rect(x - 8 * s, y - 90 * s, 16 * s, 94 * s, '#5a3d26');
-    this.circle(x, y - 150 * s, 72 * s, dark);
-    this.circle(x - 48 * s, y - 112 * s, 48 * s, dark);
-    this.circle(x + 50 * s, y - 116 * s, 50 * s, light);
-    this.circle(x + 6 * s, y - 178 * s, 46 * s, light);
-  }
-
-  /** Hanging paper lantern with ribs and a tassel. */
-  lantern(x, y, s, colour, rib) {
-    this.line(x, y - 46 * s, x, y - 26 * s, 'rgba(20,16,40,0.8)', 3 * s);
-    this.ellipse(x, y, 30 * s, 36 * s, colour);
-    for (const f of [-0.62, -0.3, 0, 0.3, 0.62]) {
-      this.arc(x + f * 30 * s, y, 34 * s, -Math.PI * 0.42, Math.PI * 0.42, rib, 2.4 * s);
-    }
-    this.rect(x - 12 * s, y - 40 * s, 24 * s, 9 * s, '#3a2a1a');
-    this.rect(x - 12 * s, y + 31 * s, 24 * s, 9 * s, '#3a2a1a');
-    this.line(x, y + 40 * s, x, y + 58 * s, rib, 3 * s);
-    this.circle(x, y + 62 * s, 5 * s, rib);
-  }
-
-  /** Simple fish facing left or right (dir = 1 right, -1 left). */
-  fish(x, y, s, colour, fin, dir = 1) {
-    this.ellipse(x, y, 42 * s, 22 * s, colour);
-    this.tri(x - dir * 38 * s, y, x - dir * 66 * s, y - 24 * s, x - dir * 66 * s, y + 24 * s, fin);
-    this.tri(x - 4 * s, y - 18 * s, x + 14 * s, y - 18 * s, x + 4 * s, y - 36 * s, fin);
-    this.circle(x + dir * 24 * s, y - 4 * s, 5 * s, '#10222e');
-    this.arc(x + dir * 12 * s, y, 16 * s, -1.1, 1.1, fin, 3.4 * s);
-  }
-
-  /** Butterfly with two wing pairs and antennae. */
-  butterfly(x, y, s, wing, spot, flap = 0) {
-    const lift = Math.sin(flap) * 8 * s;
-    this.ellipse(x - 26 * s, y - 14 * s - lift, 28 * s, 19 * s, wing, -0.6);
-    this.ellipse(x + 26 * s, y - 14 * s - lift, 28 * s, 19 * s, wing, 0.6);
-    this.ellipse(x - 20 * s, y + 16 * s, 21 * s, 15 * s, wing, 0.5);
-    this.ellipse(x + 20 * s, y + 16 * s, 21 * s, 15 * s, wing, -0.5);
-    this.circle(x - 28 * s, y - 16 * s - lift, 7 * s, spot);
-    this.circle(x + 28 * s, y - 16 * s - lift, 7 * s, spot);
-    this.ellipse(x, y, 7 * s, 26 * s, '#2e2438');
-    this.curve(x, y - 24 * s, x - 16 * s, y - 44 * s, x - 26 * s, y - 48 * s, '#2e2438', 3 * s);
-    this.curve(x, y - 24 * s, x + 16 * s, y - 44 * s, x + 26 * s, y - 48 * s, '#2e2438', 3 * s);
-  }
-
-  /** Flower: stem, leaves, petals around a centre. */
-  flower(x, y, s, petal, centre) {
-    this.curve(x, y, x + 6 * s, y - 40 * s, x, y - 78 * s, '#2f7a4a', 5 * s);
-    this.ellipse(x - 16 * s, y - 34 * s, 17 * s, 8 * s, '#3d995e', -0.6);
-    this.ellipse(x + 16 * s, y - 48 * s, 17 * s, 8 * s, '#3d995e', 0.6);
-    for (let i = 0; i < 6; i++) {
-      const a = (i * Math.PI) / 3;
-      this.circle(x + Math.cos(a) * 17 * s, y - 92 * s + Math.sin(a) * 17 * s, 14 * s, petal);
-    }
-    this.circle(x, y - 92 * s, 11 * s, centre);
-  }
-
-  /** Terracotta-style pot with a leafy plant. */
-  pottedPlant(x, y, s, pot, leaf, leafDark) {
-    this.poly([
-      [x - 34 * s, y - 52 * s], [x + 34 * s, y - 52 * s],
-      [x + 26 * s, y], [x - 26 * s, y],
-    ], pot);
-    this.rect(x - 38 * s, y - 64 * s, 76 * s, 15 * s, pot);
-    for (let i = -2; i <= 2; i++) {
-      const sway = i * 22 * s;
-      this.blob(x + sway, y - 108 * s - (2 - Math.abs(i)) * 14 * s, 34 * s, 92 * s,
-        i % 2 === 0 ? leaf : leafDark, sway * 0.35);
-    }
-  }
-
-  /** Wooden crate with cross braces. */
-  crate(x, y, s, wood, edge) {
-    this.rect(x - 42 * s, y - 42 * s, 84 * s, 84 * s, wood);
-    this.line(x - 42 * s, y - 42 * s, x + 42 * s, y + 42 * s, edge, 6 * s);
-    this.line(x + 42 * s, y - 42 * s, x - 42 * s, y + 42 * s, edge, 6 * s);
-    this.rect(x - 42 * s, y - 42 * s, 84 * s, 10 * s, edge);
-    this.rect(x - 42 * s, y + 32 * s, 84 * s, 10 * s, edge);
-  }
-
-  /** Barrel with hoops. */
-  barrel(x, y, s, wood, hoop) {
-    this.ellipse(x, y - 38 * s, 34 * s, 13 * s, wood);
-    this.rect(x - 34 * s, y - 38 * s, 68 * s, 76 * s, wood);
-    this.ellipse(x, y + 38 * s, 34 * s, 13 * s, wood);
-    this.rect(x - 35 * s, y - 22 * s, 70 * s, 8 * s, hoop);
-    this.rect(x - 35 * s, y + 14 * s, 70 * s, 8 * s, hoop);
-    this.line(x - 12 * s, y - 38 * s, x - 12 * s, y + 38 * s, hoop, 3 * s);
-    this.line(x + 12 * s, y - 38 * s, x + 12 * s, y + 38 * s, hoop, 3 * s);
-  }
-
-  /** Campfire flame stack, flickering with t. */
-  flame(x, y, s, t) {
-    const wob = Math.sin(t * 9 + x) * 5 * s;
-    this.blob(x, y - 34 * s, 62 * s, 96 * s, '#e85d26', wob);
-    this.blob(x, y - 26 * s, 42 * s, 70 * s, '#f59a23', -wob * 0.7);
-    this.blob(x, y - 16 * s, 24 * s, 44 * s, '#ffd166', wob * 0.5);
-  }
-
-  /** Deterministic starfield / speckle field from the seeded scatter. */
-  speckles(seed, key, count, box, colour, maxR = 4) {
-    for (const p of scatter(seed, key, count, box[0], box[1], box[2], box[3])) {
-      this.circle(p.x, p.y, 1 + p.s * maxR * 0.6, colour);
-    }
-  }
-
-  /** Twinkling stars: size breathes with t and each star's own phase. */
-  twinkles(seed, key, count, box, t, colour = '#ffffff') {
-    for (const p of scatter(seed, key, count, box[0], box[1], box[2], box[3])) {
-      const tw = 0.55 + 0.45 * Math.sin(t * 2.2 + p.a * 7);
-      if (p.k > 0.82) this.sparkle(p.x, p.y, 7 * p.s * tw, colour);
-      else this.circle(p.x, p.y, 2.4 * p.s * tw, colour);
-    }
-  }
-
-  /** Rows of little wave marks on water. */
-  waves(seed, key, y0, y1, colour, t) {
-    const pts = scatter(seed, key, 46, 20, y0, 980, y1);
-    for (const p of pts) {
-      const drift = Math.sin(t * 1.4 + p.a * 5) * 7;
-      this.arc(p.x + drift, p.y, 15 * p.s, Math.PI * 1.08, Math.PI * 1.92, colour, 3.4);
-    }
-  }
-
-  /** Bunting: a sagging string with triangle flags. */
-  bunting(x1, y1, x2, y2, sag, colours, count = 9, skipIndex = -1) {
-    const midX = (x1 + x2) / 2;
-    const midY = Math.max(y1, y2) + sag;
-    this.curve(x1, y1, midX, midY, x2, y2, 'rgba(30,24,48,0.75)', 3.4);
-    for (let i = 0; i < count; i++) {
-      if (i === skipIndex) continue;
-      const f = (i + 0.5) / count;
-      // Point on the quadratic string.
-      const px = (1 - f) * (1 - f) * x1 + 2 * (1 - f) * f * midX + f * f * x2;
-      const py = (1 - f) * (1 - f) * y1 + 2 * (1 - f) * f * midY + f * f * y2;
-      this.tri(px - 17, py, px + 17, py, px, py + 42, colours[i % colours.length]);
-    }
-  }
-
-  /** String of glowing lanterns sagging between two points. */
-  lanternString(x1, y1, x2, y2, sag, colours, count, t, specialIndex = -1, specialColour = null) {
-    const midX = (x1 + x2) / 2;
-    const midY = Math.max(y1, y2) + sag;
-    this.curve(x1, y1, midX, midY, x2, y2, 'rgba(16,12,36,0.9)', 3.6);
-    for (let i = 0; i < count; i++) {
-      const f = (i + 0.5) / count;
-      const px = (1 - f) * (1 - f) * x1 + 2 * (1 - f) * f * midX + f * f * x2;
-      const py = (1 - f) * (1 - f) * y1 + 2 * (1 - f) * f * midY + f * f * y2;
-      const colour = i === specialIndex && specialColour ? specialColour : colours[i % colours.length];
-      const flicker = 0.9 + 0.1 * Math.sin(t * 6 + i * 1.7);
-      this.glow(px, py + 34, 58 * flicker, 'rgba(255,190,90,0.20)');
-      this.lantern(px, py + 36, 0.82, colour, 'rgba(90,40,30,0.55)');
-    }
+    x += width + 8;
+    step += 1;
   }
 }
 
-/** Clamp helper shared by painters and renderers. */
-export function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
+function paintBackdrop(ctx, def) {
+  const p = def.palette;
+  const horizon = def.horizon;
+  switch (def.backdrop) {
+    case 'harbor': {
+      silhouetteHills(ctx, def, horizon, 64, p.silhouette);
+      // Lighthouse on the left point.
+      ctx.fillStyle = '#f4f1de';
+      ctx.fillRect(38, horizon - 168, 30, 168);
+      ctx.fillStyle = '#d64541';
+      ctx.fillRect(38, horizon - 138, 30, 24);
+      ctx.fillRect(38, horizon - 92, 30, 24);
+      ctx.fillRect(32, horizon - 188, 42, 22);
+      const beam = ctx.createLinearGradient(53, horizon - 177, 330, horizon - 120);
+      beam.addColorStop(0, 'rgba(255,240,180,0.5)');
+      beam.addColorStop(1, 'rgba(255,240,180,0)');
+      ctx.fillStyle = beam;
+      ctx.beginPath();
+      ctx.moveTo(53, horizon - 186);
+      ctx.lineTo(340, horizon - 150);
+      ctx.lineTo(340, horizon - 84);
+      ctx.lineTo(53, horizon - 168);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#5c4030';
+      ctx.fillRect(0, horizon + 58, PANEL_WIDTH, 14);
+      for (let x = 18; x < PANEL_WIDTH; x += 64) ctx.fillRect(x, horizon + 58, 10, 46);
+      break;
+    }
+    case 'market': {
+      buildingRow(ctx, def, horizon + 6, p.silhouette, true);
+      // Strings of festoon lights sagging across the square.
+      for (const [y0, sag] of [[64, 54], [128, 66], [196, 58]]) {
+        ctx.strokeStyle = 'rgba(20,14,40,0.8)';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-6, y0);
+        ctx.quadraticCurveTo(PANEL_WIDTH / 2, y0 + sag * 2, PANEL_WIDTH + 6, y0 - 10);
+        ctx.stroke();
+        for (let i = 1; i < 14; i++) {
+          const t = i / 14;
+          const x = (1 - t) * (1 - t) * -6 + 2 * (1 - t) * t * (PANEL_WIDTH / 2) + t * t * (PANEL_WIDTH + 6);
+          const y = (1 - t) * (1 - t) * y0 + 2 * (1 - t) * t * (y0 + sag * 2) + t * t * (y0 - 10);
+          drawProp(ctx, 'lantern', x, y + 14, 24, p.props[i % p.props.length], { lit: true });
+        }
+      }
+      // Stall counters along the bottom.
+      for (let x = 8; x < PANEL_WIDTH - 90; x += 128) {
+        ctx.fillStyle = '#4a3325';
+        ctx.fillRect(x, horizon + 66, 112, 62);
+        ctx.fillStyle = p.props[(x / 128 | 0) % p.props.length];
+        ctx.beginPath();
+        ctx.moveTo(x - 8, horizon + 66);
+        ctx.lineTo(x + 56, horizon + 26);
+        ctx.lineTo(x + 120, horizon + 66);
+        ctx.closePath();
+        ctx.fill();
+      }
+      break;
+    }
+    case 'alpine': {
+      // Snow peaks.
+      ctx.fillStyle = p.silhouette;
+      for (const [peakX, peakH, peakW] of [[110, 250, 300], [330, 310, 360], [540, 230, 300]]) {
+        ctx.beginPath();
+        ctx.moveTo(peakX - peakW / 2, horizon);
+        ctx.lineTo(peakX, horizon - peakH);
+        ctx.lineTo(peakX + peakW / 2, horizon);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(peakX - 34, horizon - peakH + 62);
+        ctx.lineTo(peakX, horizon - peakH);
+        ctx.lineTo(peakX + 34, horizon - peakH + 62);
+        ctx.lineTo(peakX + 12, horizon - peakH + 44);
+        ctx.lineTo(peakX - 8, horizon - peakH + 58);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = p.silhouette;
+      }
+      silhouetteHills(ctx, def, horizon + 8, 34, '#a8c8e0');
+      break;
+    }
+    case 'greenhouse': {
+      // Glass panes: arched ribs and mullions over the whole picture.
+      ctx.strokeStyle = 'rgba(70,120,95,0.75)';
+      ctx.lineWidth = 7;
+      for (let x = 40; x < PANEL_WIDTH; x += 96) {
+        ctx.beginPath();
+        ctx.moveTo(x, horizon + 40);
+        ctx.quadraticCurveTo(x, 30, x + 48, 22);
+        ctx.stroke();
+      }
+      ctx.lineWidth = 4;
+      for (const y of [110, 210, 310]) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.quadraticCurveTo(PANEL_WIDTH / 2, y - 46, PANEL_WIDTH, y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.20)';
+      ctx.beginPath();
+      ctx.moveTo(70, 0);
+      ctx.lineTo(190, 0);
+      ctx.lineTo(60, horizon);
+      ctx.lineTo(0, horizon);
+      ctx.lineTo(0, 130);
+      ctx.closePath();
+      ctx.fill();
+      // Bench the pots stand on.
+      ctx.fillStyle = '#6b4a2a';
+      ctx.fillRect(0, horizon + 34, PANEL_WIDTH, 12);
+      for (let x = 30; x < PANEL_WIDTH; x += 110) ctx.fillRect(x, horizon + 46, 10, 60);
+      break;
+    }
+    case 'observatory': {
+      silhouetteHills(ctx, def, horizon + 4, 78, p.silhouette);
+      // Observatory dome.
+      ctx.fillStyle = '#e8e2d4';
+      ctx.fillRect(120, horizon - 92, 150, 96);
+      ctx.beginPath();
+      ctx.ellipse(195, horizon - 92, 84, 74, 0, Math.PI, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#2c2350';
+      ctx.save();
+      ctx.translate(228, horizon - 140);
+      ctx.rotate(-0.62);
+      ctx.fillRect(-12, -10, 130, 20);
+      ctx.restore();
+      ctx.fillStyle = 'rgba(255,209,102,0.95)';
+      ctx.fillRect(150, horizon - 62, 22, 30);
+      ctx.fillRect(218, horizon - 62, 22, 30);
+      break;
+    }
+    case 'undersea': {
+      // God rays and a sunken arch.
+      for (let i = 0; i < 5; i++) {
+        const ray = ctx.createLinearGradient(0, 0, 0, horizon);
+        ray.addColorStop(0, 'rgba(190,240,255,0.28)');
+        ray.addColorStop(1, 'rgba(190,240,255,0)');
+        ctx.fillStyle = ray;
+        ctx.beginPath();
+        const x = 40 + i * 128;
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x + 52, 0);
+        ctx.lineTo(x + 118, horizon);
+        ctx.lineTo(x + 30, horizon);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.strokeStyle = p.silhouette;
+      ctx.lineWidth = 26;
+      ctx.beginPath();
+      ctx.arc(306, horizon + 30, 196, Math.PI * 1.08, Math.PI * 1.92);
+      ctx.stroke();
+      ctx.fillStyle = p.silhouette;
+      ctx.fillRect(96, horizon - 120, 30, 150);
+      ctx.fillRect(486, horizon - 120, 30, 150);
+      silhouetteHills(ctx, def, horizon + 56, 30, 'rgba(10,47,77,0.55)');
+      break;
+    }
+    case 'pier': {
+      buildingRow(ctx, def, horizon - 66, p.silhouette, true);
+      ctx.fillStyle = '#1d5f73';
+      ctx.fillRect(0, horizon - 66, PANEL_WIDTH, 66);
+      ctx.fillStyle = 'rgba(255,255,255,0.25)';
+      for (let x = 12; x < PANEL_WIDTH; x += 46) ctx.fillRect(x, horizon - 44 + (x % 3) * 9, 26, 3);
+      // Boardwalk planks.
+      ctx.strokeStyle = 'rgba(60,38,20,0.55)';
+      ctx.lineWidth = 3;
+      for (let y = horizon + 26; y < PANEL_HEIGHT; y += 30) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(PANEL_WIDTH, y);
+        ctx.stroke();
+      }
+      for (let x = 24; x < PANEL_WIDTH; x += 76) {
+        ctx.beginPath();
+        ctx.moveTo(x, horizon);
+        ctx.lineTo(x - 14, PANEL_HEIGHT);
+        ctx.stroke();
+      }
+      // Bunting swags.
+      for (const y0 of [52, 118]) {
+        ctx.strokeStyle = 'rgba(40,30,50,0.8)';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(-6, y0);
+        ctx.quadraticCurveTo(PANEL_WIDTH / 2, y0 + 110, PANEL_WIDTH + 6, y0);
+        ctx.stroke();
+        for (let i = 1; i < 16; i++) {
+          const t = i / 16;
+          const x = t * (PANEL_WIDTH + 12) - 6;
+          const y = y0 + Math.sin(t * Math.PI) * 56;
+          ctx.fillStyle = p.props[i % p.props.length];
+          ctx.beginPath();
+          ctx.moveTo(x - 11, y);
+          ctx.lineTo(x + 11, y);
+          ctx.lineTo(x, y + 24);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      break;
+    }
+    case 'library': {
+      // Bookshelf wall.
+      ctx.fillStyle = p.silhouette;
+      ctx.fillRect(0, 0, PANEL_WIDTH, horizon + 30);
+      for (let shelfY = 96; shelfY < horizon + 20; shelfY += 108) {
+        let x = 14;
+        let step = shelfY;
+        while (x < PANEL_WIDTH - 30) {
+          const width = 16 + ((step * 29) % 15);
+          const height = 62 + ((step * 41) % 26);
+          ctx.fillStyle = p.props[step % p.props.length];
+          if (step % 11 === 0) {
+            ctx.save();
+            ctx.translate(x + width / 2, shelfY);
+            ctx.rotate(0.16);
+            ctx.fillRect(-width / 2, -height, width, height);
+            ctx.restore();
+          } else {
+            ctx.fillRect(x, shelfY - height, width, height);
+          }
+          x += width + 3;
+          step += 1;
+        }
+        ctx.fillStyle = '#2c1d12';
+        ctx.fillRect(0, shelfY, PANEL_WIDTH, 10);
+      }
+      // Arched window glow in the middle.
+      const glow = ctx.createRadialGradient(306, 180, 10, 306, 180, 230);
+      glow.addColorStop(0, 'rgba(255,220,150,0.35)');
+      glow.addColorStop(1, 'rgba(255,220,150,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(60, 0, 492, 420);
+      break;
+    }
+    case 'oasis': {
+      silhouetteHills(ctx, def, horizon, 92, p.silhouette);
+      silhouetteHills(ctx, def, horizon + 40, 46, 'rgba(176,118,58,0.65)');
+      // The oasis pool.
+      ctx.fillStyle = '#2a9d8f';
+      ctx.beginPath();
+      ctx.ellipse(306, horizon + 86, 196, 40, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.beginPath();
+      ctx.ellipse(250, horizon + 74, 92, 14, -0.08, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'winter': {
+      buildingRow(ctx, def, horizon + 4, p.silhouette, true);
+      silhouetteHills(ctx, def, horizon + 30, 40, '#c9dcf2');
+      // A big decorated pine at the village green.
+      drawProp(ctx, 'pine', 306, horizon - 66, 210, '#2f6f4e', {});
+      const baubleColors = ['#ef476f', '#ffd166', '#2ec4b6', '#f4f1de'];
+      for (let i = 0; i < 22; i++) {
+        const t = i / 22;
+        const x = 306 + Math.sin(i * 2.4) * (14 + t * 66);
+        const y = horizon - 158 + t * 168;
+        ctx.fillStyle = baubleColors[i % 4];
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawProp(ctx, 'star', 306, horizon - 182, 40, '#ffd166', { lit: true });
+      break;
+    }
+    default:
+      silhouetteHills(ctx, def, horizon, 60, p.silhouette);
+  }
 }
 
-/** Linear interpolation between two numbers. */
-export function lerp(a, b, f) {
-  return a + (b - a) * f;
+// Paint one twin picture. `side` is 'left' (original) or 'right' (the liar).
+export function drawPanelPicture(ctx, sceneIndex, elements, side) {
+  const def = SCENES[sceneIndex];
+  ctx.save();
+  roundedClip(ctx, PANEL_WIDTH, PANEL_HEIGHT, 18);
+  paintSkyAndGround(ctx, def);
+  paintBackdrop(ctx, def);
+  for (const element of elements) {
+    drawProp(ctx, element.type, element.x, element.y, element.size, element.color, element);
+  }
+  for (const difference of def.differences) {
+    const variant = heroVariant(difference, side);
+    if (!variant.visible) continue;
+    drawProp(ctx, difference.type, variant.x, variant.y, variant.size, variant.color, variant);
+    for (let i = 0; i < variant.extra; i++) {
+      drawProp(ctx, difference.type,
+        variant.x + (i + 1) * variant.size * 0.95,
+        variant.y + (i % 2 === 0 ? -variant.size * 0.35 : variant.size * 0.3),
+        variant.size * 0.92, variant.color, variant);
+    }
+  }
+  // Gentle vignette so the picture reads as one framed place.
+  const vignette = ctx.createRadialGradient(
+    PANEL_WIDTH / 2, PANEL_HEIGHT / 2, PANEL_HEIGHT * 0.42,
+    PANEL_WIDTH / 2, PANEL_HEIGHT / 2, PANEL_HEIGHT * 0.86,
+  );
+  vignette.addColorStop(0, 'rgba(0,0,0,0)');
+  vignette.addColorStop(1, 'rgba(10,8,24,0.28)');
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, PANEL_WIDTH, PANEL_HEIGHT);
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.roundRect(1.5, 1.5, PANEL_WIDTH - 3, PANEL_HEIGHT - 3, 18);
+  ctx.stroke();
 }

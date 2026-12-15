@@ -1,368 +1,151 @@
-// state.js — DOUBLETAKE's rules, with no DOM and no canvas: screens, modes,
-// scoring, streaks, hints, mistakes, stars and campaign progress. Keeping
-// the rules pure lets tools/selftest.mjs exercise them headlessly, and the
-// renderer/input layers stay thin shells around this state.
-
-import { SCENES, sceneAt } from './scenes.js';
-import { dailySeed, makeRng, shuffled } from './rng.js';
+// Pure game rules: scoring, streaks, hints, timers, stars and unlocking.
+// No DOM here, so tools/selftest.mjs can import and verify every number.
 
 export const MODES = {
-  cozy: {
-    id: 'cozy', name: 'Cozy', blurb: 'No clock. Just the hunt.',
-    timed: false, countdown: false,
-  },
-  classic: {
-    id: 'classic', name: 'Classic', blurb: 'Beat the par for a bonus.',
-    timed: true, countdown: false,
-  },
-  blitz: {
-    id: 'blitz', name: 'Blitz', blurb: '90s. Finds buy time.',
-    timed: true, countdown: true,
-  },
+  cozy: { id: 'cozy', label: 'COZY', blurb: 'No clock. Just look.' },
+  classic: { id: 'classic', label: 'CLASSIC', blurb: 'Beat par for a time bonus.' },
+  blitz: { id: 'blitz', label: 'BLITZ', blurb: '120s. Find +6s, miss -5s.' },
 };
 
-export const RULES = {
-  basePoints: 100,       // per difference found, before the streak multiplier
-  streakWindow: 8,       // seconds between finds that keep a streak alive
-  streakStep: 0.25,      // multiplier added per streak link
-  streakCap: 3,          // highest multiplier
-  mistakePenalty: 75,    // points lost per wrong click
-  hintCost: 150,         // points per hint
-  hintsPerScene: 3,
-  blitzStart: 90,        // seconds on the Blitz clock
-  blitzFindBonus: 6,     // seconds per find in Blitz
-  blitzMistakeCost: 5,   // seconds per mistake in Blitz
-  parBonusPerSecond: 5,  // Classic: points per second under par
-};
+export const FIND_POINTS = 200;
+export const MISTAKE_PENALTY = 75;
+export const HINT_COST = 150;
+export const HINTS_PER_SCENE = 3;
+export const STREAK_WINDOW_SECONDS = 8;
+export const BLITZ_START_SECONDS = 120;
+export const BLITZ_FIND_BONUS = 6;
+export const BLITZ_MISTAKE_PENALTY = 5;
 
-/** Streak multiplier for a streak of `streak` consecutive quick finds. */
 export function streakMultiplier(streak) {
-  if (streak <= 1) return 1;
-  return Math.min(RULES.streakCap, 1 + RULES.streakStep * (streak - 1));
+  return Math.min(3, 1 + streak * 0.5);
 }
 
-/** Points a find is worth at a given streak length. */
-export function findPoints(streak) {
-  return Math.round(RULES.basePoints * streakMultiplier(streak));
+export function createRun(sceneIndex, mode, differenceCount) {
+  return {
+    sceneIndex,
+    mode,
+    differenceCount,
+    found: new Array(differenceCount).fill(false),
+    foundCount: 0,
+    score: 0,
+    streak: 0,
+    bestStreak: 0,
+    streakTimer: 0,
+    mistakes: 0,
+    clicks: 0,
+    hintsLeft: HINTS_PER_SCENE,
+    hintsUsed: 0,
+    elapsed: 0,
+    timeLeft: mode === 'blitz' ? BLITZ_START_SECONDS : Infinity,
+    finished: false,
+    failed: false,
+    clearBonus: 0,
+  };
 }
 
-/** Format seconds as m:ss for the HUD clock. */
-export function formatClock(seconds) {
-  const s = Math.max(0, Math.ceil(seconds));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+export function remainingCount(run) {
+  return run.differenceCount - run.foundCount;
 }
 
-/**
- * Stars for a cleared scene: one for finishing, one for a clean hunt
- * (few mistakes/hints), one for speed or a big score. Cozy cannot earn the
- * speed star by time, so it earns it by accuracy instead.
- */
-export function starsFor({ mode, elapsed, par, mistakes, hintsUsed, score }) {
-  let stars = 1;
-  if (mistakes <= 2 && hintsUsed <= 1) stars++;
-  if (mode === 'cozy') {
-    if (mistakes === 0 && hintsUsed === 0) stars++;
-  } else if (mode === 'blitz') {
-    if (score >= 1100) stars++;
-  } else if (elapsed <= par) {
-    stars++;
-  }
-  return Math.min(3, stars);
+export function accuracyPercent(run) {
+  if (run.clicks === 0) return 100;
+  return Math.round((run.foundCount / run.clicks) * 100);
 }
 
-export class GameState {
-  constructor(seed = dailySeed()) {
-    this.seed = seed;
-    this.screen = 'title'; // title | map | play | clear
-    this.mode = 'classic';
-    this.sceneIndex = 0;
-    this.paused = false;
-    this.soundOn = true;
-    this.magnifierOn = false;
-    this.totalScore = 0;
-    this.bestScore = 0;
-    this.stars = SCENES.map(() => 0);
-    this.unlocked = 1; // scenes playable: index < unlocked
-    this.loadProgress();
-    this.resetScene();
-    this.message = '';
-    this.messageUntil = 0;
-    this.now = 0; // seconds since boot, advanced by tick()
-  }
+// Returns the points earned, or 0 when that difference was already found.
+export function applyFind(run, differenceIndex) {
+  if (run.finished || run.found[differenceIndex]) return 0;
+  const points = Math.round(FIND_POINTS * streakMultiplier(run.streak));
+  run.found[differenceIndex] = true;
+  run.foundCount += 1;
+  run.clicks += 1;
+  run.score += points;
+  run.streak += 1;
+  run.bestStreak = Math.max(run.bestStreak, run.streak);
+  run.streakTimer = STREAK_WINDOW_SECONDS;
+  if (run.mode === 'blitz') run.timeLeft += BLITZ_FIND_BONUS;
+  if (run.foundCount >= run.differenceCount) run.finished = true;
+  return points;
+}
 
-  // ---------------------------------------------------------- persistence
-  loadProgress() {
-    try {
-      const raw = globalThis.localStorage?.getItem('doubletake-progress-v1');
-      if (!raw) return;
-      const data = JSON.parse(raw);
-      if (Array.isArray(data.stars)) {
-        this.stars = SCENES.map((_, i) => Math.max(0, Math.min(3, data.stars[i] | 0)));
-      }
-      this.unlocked = Math.max(1, Math.min(SCENES.length, data.unlocked | 0 || 1));
-      this.bestScore = Math.max(0, data.bestScore | 0);
-      if (MODES[data.mode]) this.mode = data.mode;
-    } catch {
-      // Private-mode storage failures just mean progress is session-only.
+export function applyMistake(run) {
+  if (run.finished) return 0;
+  run.clicks += 1;
+  run.mistakes += 1;
+  run.streak = 0;
+  run.streakTimer = 0;
+  run.score = Math.max(0, run.score - MISTAKE_PENALTY);
+  if (run.mode === 'blitz') run.timeLeft -= BLITZ_MISTAKE_PENALTY;
+  return MISTAKE_PENALTY;
+}
+
+// Spend a hint: returns the index of a still-hidden difference, or -1.
+export function applyHint(run, random = Math.random) {
+  if (run.finished || run.hintsLeft <= 0) return -1;
+  const hidden = [];
+  run.found.forEach((isFound, index) => { if (!isFound) hidden.push(index); });
+  if (hidden.length === 0) return -1;
+  run.hintsLeft -= 1;
+  run.hintsUsed += 1;
+  run.score = Math.max(0, run.score - HINT_COST);
+  return hidden[Math.floor(random() * hidden.length)];
+}
+
+export function tickRun(run, deltaSeconds) {
+  if (run.finished || run.failed) return;
+  run.elapsed += deltaSeconds;
+  if (run.streak > 0) {
+    run.streakTimer -= deltaSeconds;
+    if (run.streakTimer <= 0) run.streak = 0;
+  }
+  if (run.mode === 'blitz') {
+    run.timeLeft -= deltaSeconds;
+    if (run.timeLeft <= 0) {
+      run.timeLeft = 0;
+      run.failed = true;
+      run.finished = true;
     }
   }
+}
 
-  saveProgress() {
-    try {
-      globalThis.localStorage?.setItem('doubletake-progress-v1', JSON.stringify({
-        stars: this.stars,
-        unlocked: this.unlocked,
-        bestScore: this.bestScore,
-        mode: this.mode,
-      }));
-    } catch {
-      // See loadProgress: storage is best-effort.
-    }
-  }
+// Classic mode pays for finishing under par; other modes pay nothing extra.
+export function applyClearBonus(run, parSeconds) {
+  if (run.mode !== 'classic' || run.failed) return 0;
+  run.clearBonus = Math.max(0, Math.round((parSeconds - run.elapsed) * 5));
+  run.score += run.clearBonus;
+  return run.clearBonus;
+}
 
-  // -------------------------------------------------------------- scenes
-  get scene() {
-    return sceneAt(this.sceneIndex);
-  }
+export function starsForRun(run) {
+  if (run.failed || run.foundCount < run.differenceCount) return 0;
+  if (run.mistakes <= 1 && run.hintsUsed === 0) return 3;
+  if (run.mistakes <= 4 && run.hintsUsed <= 1) return 2;
+  return 1;
+}
 
-  get modeInfo() {
-    return MODES[this.mode];
-  }
+// Progress shape: { stars: [0..3 per scene], best: [score per scene] }
+export function emptyProgress(sceneCount) {
+  return { stars: new Array(sceneCount).fill(0), best: new Array(sceneCount).fill(0) };
+}
 
-  /** Fresh attempt at the current scene. */
-  resetScene() {
-    this.found = new Set();
-    this.score = 0;
-    this.streak = 0;
-    this.bestStreak = 0;
-    this.lastFindAt = -Infinity;
-    this.mistakes = 0;
-    this.hintsLeft = RULES.hintsPerScene;
-    this.hintsUsed = 0;
-    this.elapsed = 0;
-    this.timeLeft = RULES.blitzStart;
-    this.hintTarget = null; // diff id the hint ring is pulsing on
-    this.hintUntil = 0;
-    this.wrongMarks = []; // {x, y, panel, until} red-X flashes
-    this.findBursts = []; // {x, y, at} celebration rings
-    this.cleared = false;
-    this.failed = false; // Blitz clock ran out
-    this.clearReport = null;
-    // Checklist order is seeded per scene/day so it is not always table order.
-    const rng = makeRng(`${this.seed}::checklist::${this.scene.id}`);
-    this.checklist = shuffled(rng, this.scene.diffs.map((d) => d.id));
-  }
+export function isSceneUnlocked(progress, sceneIndex) {
+  if (sceneIndex === 0) return true;
+  return progress.stars[sceneIndex - 1] > 0;
+}
 
-  /** Start (or restart) a scene by index, if it is unlocked. */
-  startScene(index, mode = this.mode) {
-    if (index < 0 || index >= SCENES.length) return false;
-    if (index >= this.unlocked) return false;
-    this.sceneIndex = index;
-    this.mode = MODES[mode] ? mode : 'classic';
-    this.resetScene();
-    this.screen = 'play';
-    this.paused = false;
-    this.say(`${this.scene.name} — find ${this.scene.diffs.length} differences!`);
-    return true;
-  }
+export function recordClear(progress, sceneIndex, stars, score) {
+  progress.stars[sceneIndex] = Math.max(progress.stars[sceneIndex], stars);
+  progress.best[sceneIndex] = Math.max(progress.best[sceneIndex], score);
+  return progress;
+}
 
-  setMode(mode) {
-    if (!MODES[mode]) return;
-    this.mode = mode;
-    this.saveProgress();
-  }
+export function totalStars(progress) {
+  return progress.stars.reduce((sum, value) => sum + value, 0);
+}
 
-  get remaining() {
-    return this.scene.diffs.length - this.found.size;
-  }
-
-  get accuracy() {
-    const clicks = this.found.size + this.mistakes;
-    return clicks === 0 ? 1 : this.found.size / clicks;
-  }
-
-  say(text, seconds = 2.6) {
-    this.message = text;
-    this.messageUntil = this.now + seconds;
-  }
-
-  // ---------------------------------------------------------------- play
-  /**
-   * A click at scene-space (x, y) on either panel. Returns 'found',
-   * 'mistake', 'already' or 'ignored'. The nearest unfound difference whose
-   * radius covers the click counts, so overlapping radii stay fair.
-   */
-  clickAt(x, y, panel = 0) {
-    if (this.screen !== 'play' || this.paused || this.cleared || this.failed) {
-      return 'ignored';
-    }
-    let best = null;
-    let bestDist = Infinity;
-    for (const d of this.scene.diffs) {
-      const dist = Math.hypot(x - d.x, y - d.y);
-      if (dist <= d.r && dist < bestDist) {
-        best = d;
-        bestDist = dist;
-      }
-    }
-    if (best && this.found.has(best.id)) return 'already';
-    if (best) {
-      this.registerFind(best);
-      return 'found';
-    }
-    this.registerMistake(x, y, panel);
-    return 'mistake';
-  }
-
-  /** Mark a difference found: streak, points, Blitz time, clear check. */
-  registerFind(diff) {
-    if (this.found.has(diff.id)) return 0;
-    const quick = this.now - this.lastFindAt <= RULES.streakWindow;
-    this.streak = quick ? this.streak + 1 : 1;
-    this.bestStreak = Math.max(this.bestStreak, this.streak);
-    this.lastFindAt = this.now;
-    const points = findPoints(this.streak);
-    this.score += points;
-    this.found.add(diff.id);
-    this.findBursts.push({ x: diff.x, y: diff.y, at: this.now, points });
-    if (this.hintTarget === diff.id) this.hintTarget = null;
-    if (this.mode === 'blitz') this.timeLeft += RULES.blitzFindBonus;
-    if (this.remaining === 0) this.finishScene();
-    else this.say(`Found it! ${diff.label}. ${this.remaining} to go.`);
-    return points;
-  }
-
-  /** Wrong click: penalty, streak reset, red-X flash, Blitz time cost. */
-  registerMistake(x, y, panel = 0) {
-    this.mistakes++;
-    this.streak = 0;
-    this.score = Math.max(0, this.score - RULES.mistakePenalty);
-    this.wrongMarks.push({ x, y, panel, until: this.now + 0.9 });
-    if (this.mode === 'blitz') this.timeLeft -= RULES.blitzMistakeCost;
-    this.say('Not a difference — the twins agree there.');
-    if (this.mode === 'blitz' && this.timeLeft <= 0) this.failScene();
-  }
-
-  /**
-   * Spend a hint: pulse a shrinking ring on the unfound difference nearest
-   * the panel centre (the one a stuck player is most likely staring past).
-   * Returns the diff id, or null when no hint can be spent.
-   */
-  useHint() {
-    if (this.screen !== 'play' || this.paused || this.cleared || this.failed) return null;
-    if (this.hintsLeft <= 0 || this.remaining === 0) return null;
-    const unfound = this.scene.diffs.filter((d) => !this.found.has(d.id));
-    unfound.sort((a, b) =>
-      Math.hypot(a.x - 500, a.y - 500) - Math.hypot(b.x - 500, b.y - 500));
-    const target = unfound[0];
-    this.hintsLeft--;
-    this.hintsUsed++;
-    this.score = Math.max(0, this.score - RULES.hintCost);
-    this.hintTarget = target.id;
-    this.hintUntil = this.now + 3.2;
-    this.say('Hint: watch the shrinking ring…');
-    return target.id;
-  }
-
-  /** Scene cleared: time bonus, stars, unlock, campaign totals. */
-  finishScene() {
-    this.cleared = true;
-    let timeBonus = 0;
-    if (this.mode === 'classic') {
-      timeBonus = Math.max(0, Math.round((this.scene.par - this.elapsed)
-        * RULES.parBonusPerSecond));
-    } else if (this.mode === 'blitz') {
-      timeBonus = Math.max(0, Math.round(this.timeLeft * RULES.parBonusPerSecond));
-    }
-    this.score += timeBonus;
-    const stars = starsFor({
-      mode: this.mode,
-      elapsed: this.elapsed,
-      par: this.scene.par,
-      mistakes: this.mistakes,
-      hintsUsed: this.hintsUsed,
-      score: this.score,
-    });
-    this.stars[this.sceneIndex] = Math.max(this.stars[this.sceneIndex], stars);
-    this.unlocked = Math.max(this.unlocked,
-      Math.min(SCENES.length, this.sceneIndex + 2));
-    this.totalScore += this.score;
-    this.bestScore = Math.max(this.bestScore, this.totalScore);
-    this.clearReport = {
-      sceneName: this.scene.name,
-      score: this.score,
-      timeBonus,
-      stars,
-      elapsed: this.elapsed,
-      timeLeft: this.timeLeft,
-      mistakes: this.mistakes,
-      hintsUsed: this.hintsUsed,
-      bestStreak: this.bestStreak,
-      accuracy: this.accuracy,
-      mode: this.mode,
-      hasNext: this.sceneIndex + 1 < SCENES.length,
-    };
-    this.screen = 'clear';
-    this.say(`Scene clear! ${this.scene.name} solved for ${this.score} points.`, 60);
-    this.saveProgress();
-  }
-
-  /** Blitz clock hit zero with differences still hiding. */
-  failScene() {
-    this.failed = true;
-    this.timeLeft = 0;
-    this.clearReport = {
-      sceneName: this.scene.name,
-      score: this.score,
-      timeBonus: 0,
-      stars: 0,
-      elapsed: this.elapsed,
-      timeLeft: 0,
-      mistakes: this.mistakes,
-      hintsUsed: this.hintsUsed,
-      bestStreak: this.bestStreak,
-      accuracy: this.accuracy,
-      mode: this.mode,
-      hasNext: false,
-      failed: true,
-      remaining: this.remaining,
-    };
-    this.screen = 'clear';
-  }
-
-  togglePause() {
-    if (this.screen === 'play') this.paused = !this.paused;
-    return this.paused;
-  }
-
-  // ---------------------------------------------------------------- tick
-  /** Advance clocks by dt seconds (called every animation frame). */
-  tick(dt) {
-    this.now += dt;
-    if (this.screen !== 'play' || this.paused || this.cleared || this.failed) return;
-    this.elapsed += dt;
-    if (this.mode === 'blitz') {
-      this.timeLeft -= dt;
-      if (this.timeLeft <= 0) this.failScene();
-    }
-    if (this.hintTarget && this.now > this.hintUntil) this.hintTarget = null;
-    this.wrongMarks = this.wrongMarks.filter((m) => m.until > this.now);
-    this.findBursts = this.findBursts.filter((b) => this.now - b.at < 1.4);
-    // A stale streak quietly cools off so the HUD flame tells the truth.
-    if (this.streak > 0 && this.now - this.lastFindAt > RULES.streakWindow) {
-      this.streak = 0;
-    }
-  }
-
-  /** Clock text for the HUD, per mode. */
-  clockText() {
-    if (this.mode === 'cozy') return '--:--';
-    if (this.mode === 'blitz') return formatClock(this.timeLeft);
-    return formatClock(this.elapsed);
-  }
-
-  /** Total stars across the campaign (out of 18). */
-  get totalStars() {
-    return this.stars.reduce((a, b) => a + b, 0);
-  }
+export function formatClock(totalSeconds) {
+  if (!Number.isFinite(totalSeconds)) return '--:--';
+  const seconds = Math.max(0, Math.ceil(totalSeconds));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
 }

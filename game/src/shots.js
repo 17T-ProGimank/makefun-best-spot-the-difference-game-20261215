@@ -1,97 +1,66 @@
-// shots.js — deterministic screenshot staging. Opening the game with
-// ?shot=cover|map|hard|clear freezes the clock and arranges a real game
-// state through the same state functions a player drives (startScene,
-// registerFind, useHint), so each screenshot is an honest render of the
-// game mid-hunt — markers, counter, checklist and all. No shot code draws
-// anything itself; it only sets up state and a virtual cursor.
+// Screenshot staging: ?shot=cover|map|hard|clear freezes a real game state
+// (real scene, real rings, real HUD) so screenshots show actual play.
+// The clock is frozen; nothing here is reachable during normal play.
 
-import { PANEL } from './hud.js';
+import { emptyProgress } from './state.js';
 
-/** Scene-space point -> view coordinates on a panel (for the fake cursor). */
-function viewPoint(sceneX, sceneY, panel) {
-  const px = panel === 0 ? PANEL.leftX : PANEL.rightX;
-  return {
-    x: px + (sceneX / 1000) * PANEL.w,
-    y: PANEL.y + (sceneY / 1000) * PANEL.h,
-    panel,
-  };
+export function shotNameFromLocation() {
+  const params = new URLSearchParams(window.location.search);
+  const shot = params.get('shot');
+  return ['cover', 'map', 'hard', 'clear'].includes(shot) ? shot : null;
 }
 
-/** Find differences by id through the real scoring path. */
-function findByIds(state, ids) {
-  for (const id of ids) {
-    const diff = state.scene.diffs.find((d) => d.id === id);
-    if (diff) state.registerFind(diff);
-  }
-}
+export function stageShot(app, actions, shot) {
+  app.frozen = true;
+  app.time = 12.4;
 
-/**
- * Stage a named shot. Returns a view override {mouse, mouseDown, crosshair,
- * shakePanel} for the renderer, or null when no shot was requested.
- * The caller freezes state.now so timers, pulses and water hold still.
- */
-export function stageShot(state, name) {
-  if (name === 'cover') {
-    // Night market mid-hunt: three found, five to go, streak alive.
-    state.unlocked = 6;
-    state.stars = [3, 2, 0, 0, 0, 0];
-    state.totalScore = 1450;
-    state.startScene(1, 'classic');
-    state.elapsed = 74;
-    state.now = 120;
-    state.lastFindAt = 118.4;
-    findByIds(state, ['m-lantern', 'm-moon', 'm-cat']);
-    state.streak = 3;
-    state.bestStreak = 3;
-    state.lastFindAt = 119.2;
-    state.say('Found it! A cat arrived to supervise the market. 5 to go.', 60);
-    return { mouse: viewPoint(640, 560, 0), mouseDown: false, crosshair: null, shakePanel: null };
+  if (shot === 'map') {
+    app.progress = emptyProgress(10);
+    app.progress.stars = [3, 2, 3, 1, 2, 0, 0, 0, 0, 0];
+    app.progress.best = [2840, 2310, 2950, 1640, 2080, 0, 0, 0, 0, 0];
+    app.mode = 'classic';
+    app.screen = 'map';
+    return;
   }
-  if (name === 'map') {
-    // Campaign map: three scenes lit, stars banked, Classic selected.
-    state.unlocked = 4;
-    state.stars = [3, 2, 1, 0, 0, 0];
-    state.totalScore = 3980;
-    state.mode = 'classic';
-    state.screen = 'map';
-    state.now = 90;
-    return { mouse: { x: -100, y: -100, panel: null }, mouseDown: false, crosshair: null, shakePanel: null };
+
+  if (shot === 'cover') {
+    // Lantern Market mid-hunt: 4 rings on both panels, 6 still hiding.
+    actions.startScene(1, 'classic');
+    for (const index of [0, 2, 4, 6]) app.run.found[index] = true;
+    Object.assign(app.run, {
+      foundCount: 4, score: 2450, streak: 2, bestStreak: 3,
+      streakTimer: 5.2, mistakes: 1, clicks: 5, hintsLeft: 2,
+      hintsUsed: 1, elapsed: 74,
+    });
+    return;
   }
-  if (name === 'hard') {
-    // Undersea garden in Blitz: lens up, hint ring converging, clock low.
-    state.unlocked = 6;
-    state.stars = [3, 3, 2, 2, 1, 0];
-    state.totalScore = 6120;
-    state.startScene(5, 'blitz');
-    state.now = 200;
-    state.elapsed = 63;
-    findByIds(state, ['u-fish', 'u-starfish']);
-    state.timeLeft = 42;
-    state.streak = 2;
-    state.bestStreak = 2;
-    state.lastFindAt = 198.8;
-    state.useHint();
-    state.hintUntil = 260;
-    state.magnifierOn = true;
-    state.say('Hint: watch the shrinking ring…', 60);
-    return {
-      mouse: viewPoint(722, 800, 1),
-      mouseDown: false,
-      crosshair: null,
-      shakePanel: null,
-    };
+
+  if (shot === 'hard') {
+    // Caravan Oasis late-game: hint rings pulsing, magnifier over the liar.
+    actions.startScene(8, 'blitz');
+    for (const index of [0, 2, 5]) app.run.found[index] = true;
+    Object.assign(app.run, {
+      foundCount: 3, score: 1780, streak: 1, bestStreak: 2,
+      streakTimer: 6.4, mistakes: 2, clicks: 5, hintsLeft: 1,
+      hintsUsed: 2, elapsed: 96, timeLeft: 47,
+    });
+    app.hintIndex = 1;
+    app.hintUntil = app.time + 60;
+    app.lensHeld = true;
+    app.lensPoint = { side: 'right', x: 318, y: 352 };
+    return;
   }
-  if (name === 'clear') {
-    // Harbor cleared: full report over panels ringed with all eight finds.
-    state.unlocked = 6;
-    state.stars = [0, 0, 0, 0, 0, 0];
-    state.startScene(0, 'classic');
-    state.now = 300;
-    state.elapsed = 118;
-    state.mistakes = 1;
-    findByIds(state, state.scene.diffs.map((d) => d.id));
-    state.now = 300;
-    return { mouse: { x: -100, y: -100, panel: null }, mouseDown: false, crosshair: null, shakePanel: null };
+
+  if (shot === 'clear') {
+    actions.startScene(1, 'classic');
+    app.run.found.fill(true);
+    Object.assign(app.run, {
+      foundCount: 10, score: 3410, streak: 4, bestStreak: 6,
+      mistakes: 2, clicks: 12, hintsLeft: 2, hintsUsed: 1,
+      elapsed: 108, finished: true, clearBonus: 170,
+    });
+    app.lastStars = 2;
+    app.clearShownAt = app.time - 2;
+    app.screen = 'clear';
   }
-  return null;
 }
