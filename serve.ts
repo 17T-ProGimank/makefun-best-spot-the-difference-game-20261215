@@ -1,8 +1,5 @@
-// serve.ts — a tiny static server for game/ (Node 22, standard library
-// only), so DOUBLETAKE can be played locally with no build step:
-// `node serve.ts` serves game/ on http://localhost:8080 (override with
-// --port <n>). It refuses paths outside game/ and does nothing else clever.
-
+// Tiny static server for game/ (Node 22, standard library only).
+// `node serve.ts` serves the game; `--port N` picks a different port.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -12,9 +9,7 @@ const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
 const args = process.argv.slice(2);
 const portIndex = args.indexOf('--port');
 const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536
-  ? requested
-  : 8080;
+const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -27,7 +22,6 @@ const MIME: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
-  '.txt': 'text/plain; charset=utf-8',
 };
 
 createServer((request, response) => {

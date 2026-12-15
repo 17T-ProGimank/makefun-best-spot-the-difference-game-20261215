@@ -1,13 +1,10 @@
-// DOUBLETAKE — The Twin Lanterns: entry program (Node 22, standard library
-// only). The game itself is the static site under game/ (index.html plus ES
-// modules, no build step, no network). This program hands it in: it copies
-// game/ and screenshots/ from beside this file into the output directory
-// (/output in the grader, MAKEFUN_OUTPUT_DIR elsewhere) and writes
-// dossier.json with the kit's vendored buildDossier, under the scorer's caps.
+// DOUBLETAKE — The Twin Lanterns: 10 Scenes, 100 Lies.
+// Hands the entry in: copies game/ and screenshots/ beside this file into
+// the output directory (MAKEFUN_OUTPUT_DIR, else /output) and writes
+// dossier.json with the vendored make.fun library. Node 22, stdlib only.
 //
-// Play it locally with `node serve.ts`, then open http://localhost:8080.
-// Check the hand-in locally with:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Local check:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Play locally: node serve.ts   (then open the printed address)
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,8 +14,14 @@ import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-g
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// The scorer's caps: dossier text 160 KiB, at most 4 screenshots of 256 KiB,
-// game/ at most 993 entries / 48 MiB with paths of at most 1000 bytes.
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+}
+
+// The scorer's own caps, so a local run refuses exactly what grading would.
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -27,20 +30,12 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
 try {
-  const dossier = buildDossier(out, caps);
-  writeFileSync(join(out, 'dossier.json'), dossier);
-  console.log(`DOUBLETAKE handed in: game/, screenshots/ and dossier.json (${dossier.length} bytes) in ${out}`);
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  console.log(`dossier.json written to ${out}`);
 } catch (err) {
   if (err instanceof DossierError) {
-    console.error(`main.ts: dossier refused: ${err.message}`);
+    console.error(`main.ts: no dossier.json written: ${err.message}`);
     process.exitCode = 1;
   } else {
     throw err;
