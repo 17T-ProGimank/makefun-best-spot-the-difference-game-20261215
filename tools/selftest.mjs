@@ -1,268 +1,165 @@
-// tools/selftest.mjs — headless logic tests for DOUBLETAKE. Imports the
-// game's pure modules (scenes, rng, state) and checks the difference
-// tables, scoring/streak/hint/mistake math, mode clocks, state transitions
-// and daily-shuffle determinism. Run: node tools/selftest.mjs
-// Exits non-zero and prints every failure if anything is off.
-
-import { SCENES, DIFF_TYPES, totalDiffs, diffById } from '../game/src/scenes.js';
-import { makeRng, shuffled, variantOf, dailySeed, scatter } from '../game/src/rng.js';
+// Self-test for DOUBLETAKE's pure logic (scenes, state, rng).
+// Run: node tools/selftest.mjs   — prints the assertion count, exits 1 on failure.
+import assert from 'node:assert/strict';
 import {
-  GameState, RULES, MODES, streakMultiplier, findPoints, starsFor, formatClock,
+  SCENES, TOTAL_DIFFERENCES, TOTAL_STARS, DIFFERENCE_KINDS,
+  PANEL_WIDTH, PANEL_HEIGHT, buildSceneElements, heroVariant,
+  differenceAtPoint, parForScene,
+} from '../game/src/scenes.js';
+import {
+  createRun, applyFind, applyMistake, applyHint, tickRun, applyClearBonus,
+  starsForRun, streakMultiplier, remainingCount, accuracyPercent,
+  emptyProgress, isSceneUnlocked, recordClear, totalStars, formatClock,
+  FIND_POINTS, MISTAKE_PENALTY, HINT_COST, BLITZ_START_SECONDS,
 } from '../game/src/state.js';
+import { makeRng, hashStringToSeed, dailySeed } from '../game/src/rng.js';
 
-let passed = 0;
-const failures = [];
+let checks = 0;
+const check = (condition, message) => { assert.ok(condition, message); checks += 1; };
+const equal = (actual, expected, message) => { assert.equal(actual, expected, message); checks += 1; };
 
-function check(name, condition, detail = '') {
-  if (condition) {
-    passed++;
-  } else {
-    failures.push(`${name}${detail ? ` — ${detail}` : ''}`);
-  }
+// ---- Campaign shape -------------------------------------------------------
+equal(SCENES.length, 10, 'ten scenes');
+equal(TOTAL_DIFFERENCES, 100, 'one hundred differences');
+equal(TOTAL_STARS, 30, 'thirty stars');
+equal(new Set(SCENES.map((s) => s.name)).size, 10, 'scene names unique');
+equal(new Set(SCENES.map((s) => s.backdrop)).size, 10, 'backdrops unique');
+for (let i = 1; i < SCENES.length; i++) {
+  check(parForScene(i) > parForScene(i - 1), 'par rises with scene index');
 }
 
-function eq(name, actual, expected) {
-  check(name, actual === expected, `expected ${expected}, got ${actual}`);
-}
-
-// ------------------------------------------------------------ scene tables
-eq('six scenes', SCENES.length, 6);
-eq('48 differences total', totalDiffs(), 48);
-const seenIds = new Set();
-for (const scene of SCENES) {
-  eq(`${scene.id} has 8 diffs`, scene.diffs.length, 8);
-  check(`${scene.id} has a name and tagline`,
-    scene.name.length > 3 && scene.tagline.length > 10);
-  check(`${scene.id} par is sane`, scene.par >= 120 && scene.par <= 300);
-  const types = new Set(scene.diffs.map((d) => d.type));
-  check(`${scene.id} mixes at least 4 diff types`, types.size >= 4,
-    `types: ${[...types].join(',')}`);
-  for (const d of scene.diffs) {
-    check(`${d.id} unique`, !seenIds.has(d.id));
-    seenIds.add(d.id);
-    check(`${d.id} type known`, DIFF_TYPES.includes(d.type), d.type);
-    check(`${d.id} in bounds`,
-      d.x >= 40 && d.x <= 960 && d.y >= 40 && d.y <= 960, `${d.x},${d.y}`);
-    check(`${d.id} radius fair`, d.r >= 60 && d.r <= 120, String(d.r));
-    check(`${d.id} label present`, typeof d.label === 'string' && d.label.length > 12);
-    eq(`${d.id} findable by id`, diffById(d.id), d);
+// ---- Every scene's ten lies ----------------------------------------------
+for (const [sceneIndex, def] of SCENES.entries()) {
+  equal(def.differences.length, 10, `${def.name} has ten differences`);
+  const kinds = new Set(def.differences.map((d) => d.kind));
+  equal(kinds.size, 10, `${def.name} uses all ten kinds`);
+  for (const kind of DIFFERENCE_KINDS) check(kinds.has(kind), `${def.name} has a ${kind}`);
+  const labels = new Set(def.differences.map((d) => d.label));
+  equal(labels.size, 10, `${def.name} labels unique`);
+  for (const d of def.differences) {
+    check(d.x > 30 && d.x < PANEL_WIDTH - 30, `${def.name}/${d.label} x in bounds`);
+    check(d.y > 30 && d.y < PANEL_HEIGHT - 24, `${def.name}/${d.label} y in bounds`);
+    check(d.size >= 26 && d.size <= 130, `${def.name}/${d.label} size sane`);
+    check(d.label.length >= 6 && d.label.length <= 26, `${def.name}/${d.label} label length`);
+    if (d.kind === 'sign') check(d.textA && d.textB && d.textA !== d.textB, 'sign texts differ');
+    if (d.kind === 'recolor') check(d.colorA !== d.colorB, 'recolor colours differ');
+    if (d.kind === 'moved') check(Math.abs(d.dx) >= 40, 'moved travels far enough');
+    if (d.kind === 'resized') check(d.scale > 1.4 || d.scale < 0.7, 'resized is obvious once seen');
+    // The two sides must actually differ.
+    const left = heroVariant(d, 'left');
+    const right = heroVariant(d, 'right');
+    check(JSON.stringify(left) !== JSON.stringify(right), `${def.name}/${d.label} sides differ`);
+    // Clicking the hero on either side finds exactly this difference
+    // (unless another hero overlaps it, which the layout must prevent).
+    const noneFound = new Array(10).fill(false);
+    equal(differenceAtPoint(sceneIndex, left.x, left.y, noneFound), d.index,
+      `${def.name}/${d.label} clickable on the left`);
+    equal(differenceAtPoint(sceneIndex, right.x, right.y, noneFound), d.index,
+      `${def.name}/${d.label} clickable on the right`);
   }
-  // No two differences in a scene sit on top of each other.
-  for (let i = 0; i < scene.diffs.length; i++) {
-    for (let j = i + 1; j < scene.diffs.length; j++) {
-      const a = scene.diffs[i];
-      const b = scene.diffs[j];
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      check(`${a.id}/${b.id} separated`, dist > 110, `dist ${dist.toFixed(0)}`);
+  // Heroes keep their distance so rings never swallow a neighbour.
+  for (let a = 0; a < 10; a++) {
+    for (let b = a + 1; b < 10; b++) {
+      const da = def.differences[a];
+      const db = def.differences[b];
+      check(Math.hypot(da.x - db.x, da.y - db.y) > 74, `${def.name} heroes ${a}/${b} apart`);
     }
   }
-}
-eq('diffById unknown is null', diffById('nope'), null);
-
-// -------------------------------------------------------------------- rng
-const rngA = makeRng('seed-1');
-const rngB = makeRng('seed-1');
-eq('rng deterministic', rngA(), rngB());
-check('rng in [0,1)', (() => {
-  const r = makeRng('range');
-  for (let i = 0; i < 500; i++) {
-    const v = r();
-    if (v < 0 || v >= 1) return false;
+  // Dense seeded scatter, identical on rebuild (both panels share it).
+  const elements = buildSceneElements(sceneIndex, 12345);
+  check(elements.length >= 70, `${def.name} scatter dense (${elements.length})`);
+  equal(JSON.stringify(elements), JSON.stringify(buildSceneElements(sceneIndex, 12345)),
+    `${def.name} scatter deterministic`);
+  check(JSON.stringify(elements) !== JSON.stringify(buildSceneElements(sceneIndex, 999)),
+    `${def.name} scatter varies with seed`);
+  for (const element of elements) {
+    check(element.x >= 0 && element.x <= PANEL_WIDTH, 'scatter x in panel');
+    check(element.y >= 0 && element.y <= PANEL_HEIGHT, 'scatter y in panel');
   }
-  return true;
-})());
-const deck = [1, 2, 3, 4, 5, 6, 7, 8];
-eq('shuffle deterministic',
-  shuffled(makeRng('x'), deck).join(','), shuffled(makeRng('x'), deck).join(','));
-eq('shuffle keeps elements',
-  shuffled(makeRng('x'), deck).sort((a, b) => a - b).join(','), deck.join(','));
-eq('variant deterministic', variantOf('2026-12-15', 'm-lantern'),
-  variantOf('2026-12-15', 'm-lantern'));
-check('variant is 0 or 1', [0, 1].includes(variantOf('s', 'h-sail')));
-check('variants differ across days sometimes', (() => {
-  const ids = SCENES.flatMap((s) => s.diffs.map((d) => d.id));
-  return ids.some((id) => variantOf('day-1', id) !== variantOf('day-2', id));
-})());
-check('daily seed shape', /^doubletake-\d{4}-\d{2}-\d{2}$/.test(dailySeed(new Date(2026, 11, 15))));
-eq('daily seed value', dailySeed(new Date(2026, 11, 15)), 'doubletake-2026-12-15');
-const scatterA = scatter('seed', 'stars', 10, 0, 0, 100, 100);
-eq('scatter deterministic', JSON.stringify(scatterA),
-  JSON.stringify(scatter('seed', 'stars', 10, 0, 0, 100, 100)));
-check('scatter in box', scatterA.every((p) => p.x >= 0 && p.x <= 100 && p.y >= 0 && p.y <= 100));
-
-// ------------------------------------------------------- scoring primitives
-eq('streak x1 multiplier', streakMultiplier(1), 1);
-eq('streak x2 multiplier', streakMultiplier(2), 1.25);
-eq('streak x5 multiplier', streakMultiplier(5), 2);
-eq('streak multiplier caps', streakMultiplier(99), RULES.streakCap);
-eq('first find points', findPoints(1), 100);
-eq('third find points', findPoints(3), 150);
-eq('clock format', formatClock(74), '1:14');
-eq('clock format zero', formatClock(0), '0:00');
-eq('clock format ceil', formatClock(59.2), '1:00');
-eq('stars: clean fast classic', starsFor({
-  mode: 'classic', elapsed: 100, par: 150, mistakes: 0, hintsUsed: 0, score: 900,
-}), 3);
-eq('stars: slow messy classic', starsFor({
-  mode: 'classic', elapsed: 400, par: 150, mistakes: 6, hintsUsed: 3, score: 300,
-}), 1);
-eq('stars: perfect cozy', starsFor({
-  mode: 'cozy', elapsed: 999, par: 150, mistakes: 0, hintsUsed: 0, score: 800,
-}), 3);
-eq('stars: blitz big score', starsFor({
-  mode: 'blitz', elapsed: 60, par: 150, mistakes: 1, hintsUsed: 0, score: 1300,
-}), 3);
-check('three modes exist', ['cozy', 'classic', 'blitz'].every((m) => MODES[m]));
-
-// ------------------------------------------------------------ state machine
-function freshState() {
-  const s = new GameState('doubletake-2026-12-15');
-  s.unlocked = 6;
-  s.stars = [0, 0, 0, 0, 0, 0];
-  s.totalScore = 0;
-  return s;
 }
 
-const s = freshState();
-eq('boots to title', s.screen, 'title');
-check('locked scene refused', (() => {
-  const locked = freshState();
-  locked.unlocked = 1;
-  return locked.startScene(3) === false && locked.screen === 'title';
-})());
-check('start scene 2', s.startScene(1, 'classic'));
-eq('screen is play', s.screen, 'play');
-eq('remaining starts at 8', s.remaining, 8);
-eq('checklist covers all diffs', s.checklist.length, 8);
-eq('checklist is a permutation',
-  [...s.checklist].sort().join(','), s.scene.diffs.map((d) => d.id).sort().join(','));
+// ---- RNG ------------------------------------------------------------------
+const rngA = makeRng(42);
+const rngB = makeRng(42);
+for (let i = 0; i < 50; i++) equal(rngA.next(), rngB.next(), 'rng deterministic');
+check(hashStringToSeed('doubletake') !== hashStringToSeed('doubletakf'), 'hash separates');
+equal(dailySeed(new Date(2026, 11, 15)), dailySeed(new Date(2026, 11, 15)), 'daily seed stable');
+check(dailySeed(new Date(2026, 11, 15)) !== dailySeed(new Date(2026, 11, 16)), 'daily seed rotates');
 
-// Clicking a difference centre finds it; clicking it again is 'already'.
-const first = s.scene.diffs[0];
-eq('click finds', s.clickAt(first.x, first.y, 1), 'found');
-eq('remaining drops', s.remaining, 7);
-eq('score after first find', s.score, 100);
-eq('re-click is already', s.clickAt(first.x, first.y, 0), 'already');
-eq('already costs nothing', s.score, 100);
+// ---- Scoring, streaks, mistakes, hints ------------------------------------
+equal(streakMultiplier(0), 1, 'streak x1 at zero');
+equal(streakMultiplier(2), 2, 'streak x2 at two');
+equal(streakMultiplier(4), 3, 'streak x3 at four');
+equal(streakMultiplier(99), 3, 'streak capped at x3');
 
-// Quick second find builds the streak and pays the multiplier.
-s.now += 3;
-const second = s.scene.diffs[1];
-eq('second find', s.clickAt(second.x, second.y, 0), 'found');
-eq('streak is 2', s.streak, 2);
-eq('score pays 125 for streak find', s.score, 225);
+const run = createRun(0, 'classic', 10);
+equal(remainingCount(run), 10, 'ten left at start');
+equal(applyFind(run, 0), FIND_POINTS, 'first find pays base');
+equal(applyFind(run, 0), 0, 'refinding pays nothing');
+equal(applyFind(run, 1), Math.round(FIND_POINTS * 1.5), 'second find streak bonus');
+equal(run.streak, 2, 'streak grows');
+equal(remainingCount(run), 8, 'eight left');
+const scoreBeforeMistake = run.score;
+applyMistake(run);
+equal(run.score, scoreBeforeMistake - MISTAKE_PENALTY, 'mistake penalty');
+equal(run.streak, 0, 'mistake breaks streak');
+equal(accuracyPercent(run), 67, 'accuracy math');
+const scoreBeforeHint = run.score;
+const hinted = applyHint(run, () => 0);
+check(hinted >= 0 && !run.found[hinted], 'hint points at a hidden lie');
+equal(run.score, scoreBeforeHint - HINT_COST, 'hint cost');
+equal(run.hintsLeft, 2, 'hint spent');
+applyHint(run, () => 0.5);
+applyHint(run, () => 0.9);
+equal(applyHint(run), -1, 'hints run out');
 
-// A wrong click: penalty, streak reset, mistake counted.
-eq('wrong click is a mistake', s.clickAt(500, 60, 1), 'mistake');
-eq('mistake penalty', s.score, 225 - RULES.mistakePenalty);
-eq('streak reset', s.streak, 0);
-eq('mistakes counted', s.mistakes, 1);
-check('accuracy reflects clicks', Math.abs(s.accuracy - 2 / 3) < 1e-9);
+// Streak window expiry.
+const streakRun = createRun(0, 'cozy', 10);
+applyFind(streakRun, 0);
+tickRun(streakRun, 4);
+equal(streakRun.streak, 1, 'streak survives inside window');
+tickRun(streakRun, 5);
+equal(streakRun.streak, 0, 'streak expires after window');
+check(streakRun.timeLeft === Infinity, 'cozy has no countdown');
 
-// Score never goes below zero.
-const broke = freshState();
-broke.startScene(0, 'classic');
-broke.clickAt(500, 60, 0);
-eq('score floored at 0', broke.score, 0);
+// ---- Blitz clock ------------------------------------------------------------
+const blitz = createRun(3, 'blitz', 10);
+equal(blitz.timeLeft, BLITZ_START_SECONDS, 'blitz starts at 120');
+applyFind(blitz, 0);
+equal(blitz.timeLeft, BLITZ_START_SECONDS + 6, 'blitz find adds 6s');
+applyMistake(blitz);
+equal(blitz.timeLeft, BLITZ_START_SECONDS + 1, 'blitz mistake costs 5s');
+tickRun(blitz, BLITZ_START_SECONDS + 2);
+check(blitz.failed && blitz.finished, 'blitz times out');
+equal(starsForRun(blitz), 0, 'failed run earns no stars');
 
-// Streak cools off after the window.
-const cool = freshState();
-cool.startScene(0, 'classic');
-cool.clickAt(cool.scene.diffs[0].x, cool.scene.diffs[0].y, 0);
-cool.tick(RULES.streakWindow + 1);
-eq('streak cools', cool.streak, 0);
-cool.clickAt(cool.scene.diffs[1].x, cool.scene.diffs[1].y, 0);
-eq('slow find restarts streak at 1', cool.streak, 1);
+// ---- Clear bonus and stars --------------------------------------------------
+const classic = createRun(0, 'classic', 10);
+for (let i = 0; i < 10; i++) applyFind(classic, i);
+check(classic.finished, 'finding all ten finishes');
+classic.elapsed = parForScene(0) - 20;
+equal(applyClearBonus(classic, parForScene(0)), 100, 'under-par bonus 5/s');
+equal(starsForRun(classic), 3, 'clean run is three stars');
+classic.mistakes = 3;
+equal(starsForRun(classic), 2, 'three misses is two stars');
+classic.hintsUsed = 2;
+equal(starsForRun(classic), 1, 'hints and misses is one star');
+const cozy = createRun(0, 'cozy', 10);
+for (let i = 0; i < 10; i++) applyFind(cozy, i);
+equal(applyClearBonus(cozy, parForScene(0)), 0, 'cozy pays no time bonus');
 
-// Hints: cost, stock, target is unfound, exhaustion.
-const hinted = freshState();
-hinted.startScene(2, 'classic');
-hinted.score = 500;
-const target = hinted.useHint();
-check('hint returns a diff id', typeof target === 'string');
-check('hint target unfound', !hinted.found.has(target));
-eq('hint cost deducted', hinted.score, 500 - RULES.hintCost);
-eq('hints left drops', hinted.hintsLeft, RULES.hintsPerScene - 1);
-hinted.useHint();
-hinted.useHint();
-eq('hints exhaust', hinted.useHint(), null);
-eq('hint stock empty', hinted.hintsLeft, 0);
+// ---- Progress, unlocking ------------------------------------------------------
+const progress = emptyProgress(10);
+check(isSceneUnlocked(progress, 0), 'first scene open');
+check(!isSceneUnlocked(progress, 1), 'second scene locked');
+recordClear(progress, 0, 2, 2100);
+check(isSceneUnlocked(progress, 1), 'clearing unlocks next');
+recordClear(progress, 0, 1, 1500);
+equal(progress.stars[0], 2, 'stars keep the best');
+equal(progress.best[0], 2100, 'best score keeps the best');
+equal(totalStars(progress), 2, 'star total');
+equal(formatClock(74), '1:14', 'clock format');
+equal(formatClock(600), '10:00', 'clock format minutes');
+equal(formatClock(Infinity), '--:--', 'clock format infinity');
 
-// Pause blocks clicks and clocks.
-const paused = freshState();
-paused.startScene(0, 'classic');
-paused.togglePause();
-eq('paused click ignored',
-  paused.clickAt(paused.scene.diffs[0].x, paused.scene.diffs[0].y, 0), 'ignored');
-paused.tick(10);
-eq('paused clock frozen', paused.elapsed, 0);
-paused.togglePause();
-paused.tick(2);
-eq('resumed clock runs', paused.elapsed, 2);
-
-// Classic clear: par bonus, stars, unlock, report.
-const clear = freshState();
-clear.unlocked = 1;
-clear.startScene(0, 'classic');
-clear.elapsed = 100; // par 150 -> 50s * 5 = 250 bonus
-for (const d of clear.scene.diffs) clear.registerFind(d);
-eq('clear screen', clear.screen, 'clear');
-check('cleared flag', clear.cleared);
-eq('par bonus in report', clear.clearReport.timeBonus, 250);
-check('stars awarded', clear.stars[0] >= 2);
-eq('next scene unlocked', clear.unlocked, 2);
-check('campaign total banked', clear.totalScore === clear.score && clear.score > 1000);
-eq('remaining zero', clear.remaining, 0);
-
-// Blitz: finds buy time, mistakes cost time, timeout fails the scene.
-const blitz = freshState();
-blitz.startScene(3, 'blitz');
-eq('blitz starts at 90', blitz.timeLeft, RULES.blitzStart);
-blitz.clickAt(blitz.scene.diffs[0].x, blitz.scene.diffs[0].y, 1);
-eq('blitz find buys time', blitz.timeLeft, RULES.blitzStart + RULES.blitzFindBonus);
-blitz.clickAt(500, 60, 1);
-eq('blitz mistake costs time',
-  blitz.timeLeft, RULES.blitzStart + RULES.blitzFindBonus - RULES.blitzMistakeCost);
-blitz.tick(200);
-check('blitz timeout fails', blitz.failed);
-eq('failed report screen', blitz.screen, 'clear');
-check('failed report counts remaining', blitz.clearReport.remaining === 7);
-
-// Cozy: no clock pressure, clock text is dashes.
-const cozy = freshState();
-cozy.startScene(4, 'cozy');
-cozy.tick(600);
-eq('cozy never fails', cozy.failed, false);
-eq('cozy clock text', cozy.clockText(), '--:--');
-eq('classic clock text', (() => {
-  const c = freshState();
-  c.startScene(0, 'classic');
-  c.elapsed = 65;
-  return c.clockText();
-})(), '1:05');
-
-// Restart resets the attempt but keeps campaign progress.
-const again = freshState();
-again.startScene(0, 'classic');
-again.clickAt(again.scene.diffs[0].x, again.scene.diffs[0].y, 0);
-again.startScene(0, 'classic');
-eq('restart clears found', again.found.size, 0);
-eq('restart clears score', again.score, 0);
-eq('restart restores hints', again.hintsLeft, RULES.hintsPerScene);
-
-// Checklist order is seeded: same seed same order, different day differs.
-const dayA = new GameState('doubletake-2026-12-15');
-dayA.unlocked = 6;
-dayA.startScene(1, 'classic');
-const dayB = new GameState('doubletake-2026-12-15');
-dayB.unlocked = 6;
-dayB.startScene(1, 'classic');
-eq('checklist deterministic per seed', dayA.checklist.join(','), dayB.checklist.join(','));
-
-// ------------------------------------------------------------------ report
-if (failures.length > 0) {
-  console.error(`SELFTEST FAILED: ${failures.length} failure(s), ${passed} passed`);
-  for (const f of failures) console.error(`  ✗ ${f}`);
-  process.exit(1);
-}
-console.log(`SELFTEST OK: ${passed} checks passed, 0 failures`);
+console.log(`selftest: ${checks} checks passed`);
